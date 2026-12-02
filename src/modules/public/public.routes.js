@@ -60,12 +60,13 @@ async function homeStats() {
 }
 
 // The counters change slowly and every home-page visit reads them, so they are
-// kept for five minutes. A new visit still gets the live total from POST /visits.
-const STATS_TTL_MS = 5 * 60 * 1000;
+// kept for a minute, so an event that has just concluded is counted within a
+// minute. A new visit still gets the live total from POST /visits.
+const STATS_TTL_MS = 60 * 1000;
 const cachedHomeStats = ttlCached(homeStats, env.isTest ? 0 : STATS_TTL_MS);
 
 // Events organised per district (every approved event that was not
-// cancelled, past or upcoming): the map's pointers show this count.
+// cancelled, past or upcoming), shown beside the upcoming count.
 async function eventCountsByDistrict() {
   const rows = await query(
     `SELECT e.district_id, COUNT(*)::int AS n FROM events e
@@ -74,30 +75,48 @@ async function eventCountsByDistrict() {
   return new Map(rows.map((r) => [r.district_id, r.n]));
 }
 
+// Past events shown on the home page; the rest open from "View all".
+const HOME_PAST_EVENTS = 6;
+// Every current event is sent, so the upcoming list and the map's counts can
+// never disagree because one of them was cut off.
+const CURRENT_EVENTS_MAX = 1000;
+
 // The home page's live data: statistics, completed events' stories, the events
-// running today as highlights, live
-// and upcoming events with their stall availability, districts for the map
-// and approved sponsors.
+// running today as highlights, live and upcoming events with their stall
+// availability, the latest past events, districts for the map and approved
+// sponsors.
+//
+// The "Upcoming Bajar Peth events" list and the map's per-district counts are
+// built from the same rows (approved, published, not deleted, not cancelled,
+// and whose to date has not ended in IST), so an event approved a moment ago
+// shows in both or in neither.
 router.get("/thet-bajar", asyncHandler(async (_req, res) => {
-  const [stats, stories, current, districts, counts, sponsors] = await Promise.all([
+  const [stats, stories, current, past, pastTotal, districts, organised, sponsors] = await Promise.all([
     cachedHomeStats(),
     events.pastStories(),
-    events.listPublic({ limit: 200 }),
+    events.listPublic({ limit: CURRENT_EVENTS_MAX }),
+    events.listPublic({ phases: ["completed"], order: "past", limit: HOME_PAST_EVENTS }),
+    events.countPublic({ phases: ["completed"] }),
     listDistricts({ activeOnly: true }),
     eventCountsByDistrict(),
     publicSponsors(),
   ]);
   const byDistrict = new Map();
-  for (const e of current) {
-    if (e.phase === "upcoming") byDistrict.set(e.district_id, [...(byDistrict.get(e.district_id) ?? []), e.id]);
-  }
+  for (const e of current) byDistrict.set(e.district_id, [...(byDistrict.get(e.district_id) ?? []), e.id]);
   res.set("Cache-Control", "no-cache");
   return success(res, {
     stats: { ...stats, total_visitors: Number(stats.total_visitors ?? 0) },
     stories,
     highlights: current.filter((e) => e.phase === "live"),
     events: current,
-    districts: districts.map((d) => ({ ...d, event_ids: byDistrict.get(d.id) ?? [], event_count: counts.get(d.id) ?? 0 })),
+    past_events: past,
+    past_total: pastTotal,
+    districts: districts.map((d) => {
+      const ids = byDistrict.get(d.id) ?? [];
+      // event_count: upcoming and ongoing events, exactly the cards the
+      // upcoming list shows for the district; organised_count: all of them.
+      return { ...d, event_ids: ids, event_count: ids.length, organised_count: organised.get(d.id) ?? 0 };
+    }),
     sponsors,
   });
 }));
@@ -126,12 +145,23 @@ router.post("/visits", visitLimit, asyncHandler(async (_req, res) => {
 const eventsQuery = z.object({
   district: z.string().trim().max(40).optional().default(""),
   phase: z.enum(["current", "past"]).optional().default("current"),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(100),
+  page: z.coerce.number().int().min(1).optional().default(1),
 });
 
+// Current events soonest first; past events most recently concluded first
+// (the "View all past events" archive pages through these).
 router.get("/events", asyncHandler(async (req, res) => {
   const q = parseOrThrow(eventsQuery, req.query);
-  const phases = q.phase === "past" ? ["completed"] : ["live", "upcoming"];
-  return success(res, await events.listPublic({ phases, district: q.district, limit: 100 }));
+  const past = q.phase === "past";
+  const phases = past ? ["completed"] : ["live", "upcoming"];
+  const [rows, total] = await Promise.all([
+    events.listPublic({ phases, district: q.district, limit: q.limit, offset: (q.page - 1) * q.limit, order: past ? "past" : "current" }),
+    events.countPublic({ phases, district: q.district }),
+  ]);
+  res.set("X-Total-Count", String(total));
+  res.set("Cache-Control", "no-cache");
+  return success(res, rows);
 }));
 
 router.get("/events/:id", asyncHandler(async (req, res) =>

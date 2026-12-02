@@ -157,9 +157,9 @@ Read-only audit trail: `GET` with `search`, `action`, `entity`.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/public/thet-bajar` | Home data: `stories` (completed events for the carousel), `stats` (cached for 5 minutes; `total_events` = approved events completed to date, `total_participants` = approved stall bookings, `total_visitors` = visitor counter, plus live / upcoming counts), `highlights` (the events running today), live + upcoming `events` (with `quotas`, `bookable`, `city`, `event_time`, `venue_map_link`), active `districts` (lat/lng, `event_ids` of upcoming events, `event_count` = every approved event organised there) and `sponsors` (approved sponsors, then sponsors named on approved events). |
+| GET | `/public/thet-bajar` | Home data: `stories` (completed events for the carousel), `stats` (cached for 1 minute; `total_events` = approved events completed to date, `total_participants` = approved stall bookings, `total_visitors` = visitor counter, plus live / upcoming counts), `highlights` (the events running today), live + upcoming `events` soonest first (with `quotas`, `bookable`, `city`, `event_time`, `venue_map_link`, `ends_at`), `past_events` (the latest 6 completed events, most recently concluded first) and `past_total`, active `districts` (lat/lng; `event_ids` / `event_count` = exactly the live + upcoming `events` of the district, `organised_count` = every approved event organised there) and `sponsors` (approved sponsors, then sponsors named on approved events). |
 | POST | `/public/visits` | Counts a visit; `{ total_visitors, counted }`. The counter starts at 1,000,000. Limited to 20 per connection per hour (beyond that the total is returned uncounted). |
-| GET | `/public/events?district=<code>&phase=current\|past` | Public events. |
+| GET | `/public/events?district=<code>&phase=current\|past&page=&limit=` | Public events: current soonest first, past most recently concluded first (`limit` 1–100, default 100). `X-Total-Count` header. |
 | GET | `/public/events/:id` | One event with its `gallery`. |
 | GET | `/public/events/:id/slots` | Live availability: `{ quotas: { general, ews }, available, total, state: open\|waitlist\|closed }`. `Cache-Control: no-store`. |
 | GET | `/public/forms/vendor_registration` | The stall booking form definition (every field, in order). |
@@ -188,9 +188,11 @@ Payload: `event_id`, `name`, `business_name`, `nature_of_business` (an option va
 | PUT/DELETE | `/admin/sponsors/:id` | A manager cannot edit while `pending`; editing an `approved` sponsor returns it to `draft`. |
 | POST | `/admin/sponsors/:id/request-approval` | `draft|rejected` → `pending`. |
 | POST | `/admin/sponsors/:id/review` | Super admin: `{ decision: approved\|rejected, note }` (note required to reject). |
-| GET | `/admin/event-media?event_id=` | Event gallery. `POST /upload` (multipart `file`, `event_id?`, `caption?`) also serves event photo and logo uploads. `DELETE /:id`. |
+| GET | `/admin/event-media?event_id=` | Event gallery. `POST /photo` (multipart `file`, `event_id?`, `caption?`): event covers and gallery photos — JPEG, JPG, PNG, WebP, HEIC or HEIF up to 10 MB; HEIC / HEIF is converted to JPEG (`mime_type`, `url` of the stored file are returned); other types `422`, larger files `413`. `POST /upload` (same fields) serves other images such as sponsor logos. `DELETE /:id`. |
 | GET | `/admin/analytics` | GIS report: per-district events, stalls, applicants, sponsors with lat/lng, plus totals, status / caste / quota splits and a 12-month trend. |
 | GET/PUT | `/admin/forms/vendor_registration` | Super admin form builder: `{ title, fields: [{ key, label_mr, label_en, type, required, enabled, placeholder, options, max }] }`. Types: `text`, `email`, `phone`, `number`, `pan`, `date`, `textarea`, `select` (dropdown), `radio`, `checkbox` (a group with options, a single tick box without), `file`, `password` (stored as a bcrypt hash), `url` (link). System fields (`name`, `business_name`, `nature_of_business`, `product_categories`, `aadhaar`, `caste_category`, `caste_name`, `caste_certificate`, `phone`, `email`, `udyam_number`) are always kept and keep their type; the first eight are always mandatory, the last three can be made optional or hidden. |
+
+**Event lifecycle (IST).** An event's phase is computed on every request in Asia/Kolkata time, whatever the server's zone: `upcoming` before its from date, `live` until its to date has ended — at the closing time read from `event_time` (e.g. "10:00 AM - 03:00 PM"), or at 23:59:59 IST when none can be read — then `completed`. Live and upcoming events are bookable; completed ones move to `past_events` and refuse bookings. Nothing has to be switched by hand.
 
 The landing carousel comes from completed events: `stories` in `/public/thet-bajar` lists each approved success story of a completed event, and completed events with none (using the opening of their description), newest first.
 

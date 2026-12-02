@@ -3,7 +3,9 @@ import { unlink } from "fs/promises";
 import { z } from "zod";
 import { query, queryOne } from "../../db/pool.js";
 import { districtScope, requirePortal } from "../../middleware/auth.js";
-import { assertImageContent, MEDIA_SUBDIR, uploadImage } from "../../middleware/upload.js";
+import {
+  assertImageContent, EVENT_PHOTO_FORMATS_MESSAGE, eventPhotoTooLarge, finalizeEventPhoto, MEDIA_SUBDIR, uploadEventPhoto, uploadImage,
+} from "../../middleware/upload.js";
 import { AppError, asyncHandler, notFound, parseOrThrow, success, validation } from "../../lib/errors.js";
 import { cleanString, idParam } from "../../lib/validators.js";
 import { audit } from "../../lib/audit.js";
@@ -44,21 +46,21 @@ router.get("/", asyncHandler(async (req, res) => {
   return success(res, rows);
 }));
 
-router.post("/upload", uploadImage.single("file"), asyncHandler(async (req, res) => {
-  if (!req.file) throw new AppError("VALIDATION_ERROR", "No file uploaded", 422, [{ field: "file", message: "Choose an image to upload" }]);
-  await assertImageContent(req.file);
+// Saves a stored, checked file to the media library and, with an event_id,
+// adds it to that event's gallery.
+async function saveUpload(req, res, file) {
   try {
     const body = parseOrThrow(uploadBody, req.body);
     const event = body.event_id ? await scopedEvent(body.event_id, districtScope(req)) : null;
     const media = await queryOne(
       `INSERT INTO media_assets (filename, original_name, mime_type, size_bytes, url, alt_text, uploaded_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, url, original_name`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, url, original_name, mime_type`,
       [
-        req.file.filename,
+        file.filename,
         req.file.originalname.replace(/[^\p{L}\p{N}._ -]/gu, "_").slice(0, 200),
-        req.file.mimetype,
-        req.file.size,
-        `/uploads/${MEDIA_SUBDIR}/${req.file.filename}`,
+        file.mimetype,
+        file.size,
+        `/uploads/${MEDIA_SUBDIR}/${file.filename}`,
         body.caption,
         req.user.id,
       ]
@@ -74,11 +76,27 @@ router.post("/upload", uploadImage.single("file"), asyncHandler(async (req, res)
     }
     await audit(req.user, "upload", "media_assets", media.id,
       `Uploaded ${media.original_name}${event ? ` to the gallery of "${event.title_en || event.title_mr}"` : ""}`);
-    return success(res, { media_id: media.id, url: media.url, ...(item ?? {}) }, 201);
+    return success(res, { media_id: media.id, url: media.url, mime_type: media.mime_type, ...(item ?? {}) }, 201);
   } catch (err) {
-    await unlink(req.file.path).catch(() => {});
+    await unlink(file.path).catch(() => {});
     throw err;
   }
+}
+
+// Any library image (sponsor logos and the like).
+router.post("/upload", uploadImage.single("file"), asyncHandler(async (req, res) => {
+  if (!req.file) throw new AppError("VALIDATION_ERROR", "No file uploaded", 422, [{ field: "file", message: "Choose an image to upload" }]);
+  await assertImageContent(req.file);
+  return saveUpload(req, res, req.file);
+}));
+
+// Event photos (covers and gallery): JPEG, JPG, PNG, WebP, HEIC or HEIF up to
+// 10 MB. HEIC / HEIF is stored as JPEG, so every browser can show it.
+router.post("/photo", uploadEventPhoto.single("file"), eventPhotoTooLarge, asyncHandler(async (req, res) => {
+  if (!req.file) {
+    throw new AppError("VALIDATION_ERROR", "No file uploaded", 422, [{ field: "file", message: `Choose a photo to upload. ${EVENT_PHOTO_FORMATS_MESSAGE}` }]);
+  }
+  return saveUpload(req, res, await finalizeEventPhoto(req.file));
 }));
 
 router.delete("/:id", asyncHandler(async (req, res) => {

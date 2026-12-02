@@ -4,7 +4,7 @@
 // analytics) against their own throwaway database.
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync } from "fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from "fs";
 import os from "os";
 import path from "path";
 import pg from "pg";
@@ -78,8 +78,17 @@ const reserved = (o = {}) => book({ caste_category: "sc", caste_name: "Mahar", .
 
 const slots = async (id = eventId) => (await call("GET", `/public/events/${id}/slots`, { auth: null })).body.data;
 const home = async () => (await call("GET", "/public/thet-bajar", { auth: null })).body.data;
-const today = () => new Date().toISOString().slice(0, 10);
-const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+// Dates as the events are run: in IST (UTC+05:30), whatever the machine's zone.
+const IST_MS = 330 * 60000;
+const inDays = (n) => new Date(Date.now() + IST_MS + n * 86400000).toISOString().slice(0, 10);
+const today = () => inDays(0);
+// "hh:mm AM/PM" in IST, `minutes` from now; null if that is not today in IST.
+function istClock(minutes) {
+  const t = new Date(Date.now() + IST_MS + minutes * 60000);
+  if (t.toISOString().slice(0, 10) !== today()) return null;
+  const h = t.getUTCHours();
+  return `${String(h % 12 || 12).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+}
 
 const eventBody = (o = {}) => ({
   title_mr: "पुणे बाजार पेठ", title_en: "Pune Bajar Peth", venue_mr: "शिवाजीनगर", venue_en: "Shivajinagar",
@@ -266,13 +275,13 @@ test("event photos are limited by type and size, and a long description is cut f
     [`cover-${mime.replace("/", "-")}-${bytes}`, mime, bytes, `/uploads/media/cover-${bytes}`]
   )).rows[0].id;
   const withCover = async (id) => call("POST", "/admin/events", { body: eventBody({ district_id: district("nashik").id, cover_media_id: id }) });
-  const big = await withCover(await media("image/webp", 3 * 1024 * 1024 + 1));
+  const big = await withCover(await media("image/webp", 10 * 1024 * 1024 + 1));
   assert.equal(big.status, 422);
-  assert.match(JSON.stringify(big.body), /at most 3 MB/);
+  assert.match(JSON.stringify(big.body), /at most 10 MB/);
   const gif = await withCover(await media("image/gif", 1000));
   assert.equal(gif.status, 422);
-  assert.match(JSON.stringify(gif.body), /JPG, PNG or WebP/);
-  const ok = await withCover(await media("image/webp", 3 * 1024 * 1024));
+  assert.match(JSON.stringify(gif.body), /JPEG, JPG, PNG, WebP, HEIC or HEIF/);
+  const ok = await withCover(await media("image/webp", 10 * 1024 * 1024));
   assert.equal(ok.status, 201, JSON.stringify(ok.body));
 
   for (const id of [long.id, ok.body.data.id]) await call("DELETE", `/admin/events/${id}`);
@@ -289,9 +298,12 @@ test("public home data: statistics, highlights, district event counts and the sl
   assert.deepEqual(data.events.map((e) => e.id), [eventId], "completed events are not bookable cards");
   assert.deepEqual(data.stories.map((e) => e.event_id), [past.id], "stories come from completed events only");
   const p = data.districts.find((d) => d.code === "pune");
-  assert.equal(p.event_count, 2, "the map counts every event organised in the district");
-  assert.deepEqual(p.event_ids, [], "the map's upcoming list leaves out an event already running");
+  assert.equal(p.event_count, 1, "the map counts the district's upcoming and ongoing events");
+  assert.deepEqual(p.event_ids, [eventId], "exactly the events the upcoming list shows, a running one included");
+  assert.equal(p.organised_count, 2, "and every event organised there");
   assert.equal(data.districts.find((d) => d.code === "akola").event_count, 0);
+  assert.deepEqual(data.past_events.map((e) => e.id), [past.id], "the completed event is a past event");
+  assert.equal(data.past_total, 1);
 
   const s = await slots();
   assert.deepEqual(s.quotas, { general: { total: 2, available: 2 }, ews: { total: 1, available: 1 } });
@@ -714,4 +726,197 @@ test("success stories: photos are stored as WebP, and other types and large file
 
   assert.equal((await upload(Buffer.concat([png, Buffer.alloc(3 * 1024 * 1024)]), "image/png")).status, 422, "over 3 MB");
   assert.equal((await upload(await sharp(png).gif().toBuffer(), "image/gif")).status, 422, "GIF is refused");
+});
+
+// ── SRS v1.2: BUG-01, CR-01, CR-02 ────────────────────────────────────────
+
+test("event lifecycle: the closing time is read from the time of event, in IST", async () => {
+  const { ENDS_AT_SQL } = await import("../src/modules/events/events.service.js");
+  const endsAt = async (time) => (await pool.query(
+    `SELECT to_char(${ENDS_AT_SQL} AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI:SS') AS t
+       FROM (VALUES ('2026-01-10'::date, $1::text)) AS e(end_date, event_time)`,
+    [time]
+  )).rows[0].t;
+  assert.equal(await endsAt("10:00 AM - 03:00 PM"), "2026-01-10 15:00:00");
+  assert.equal(await endsAt("10:00 AM – 8:00 PM"), "2026-01-10 20:00:00");
+  assert.equal(await endsAt("9 am to 6 p.m."), "2026-01-10 18:00:00");
+  assert.equal(await endsAt("09:00 - 18:30 hrs"), "2026-01-10 18:30:00");
+  assert.equal(await endsAt("11:00 AM - 12:00 PM"), "2026-01-10 12:00:00");
+  // No readable closing time (or midnight): open until the end of the to date.
+  for (const time of ["", "All day", "10:00 AM onwards", "10 - 6", "10:00 AM - 12:00 AM", "25:00", "13:00 PM", "Morning 10"]) {
+    assert.equal(await endsAt(time), "2026-01-11 00:00:00", `"${time}" runs to the end of the day`);
+  }
+});
+
+test("BUG-01 / QA-01: an approved event is in the upcoming list and the map at once; ongoing events stay", async () => {
+  const created = [];
+  const homeIds = async () => (await home()).events.map((e) => e.id);
+
+  // A district officer's future event: in neither place until approved.
+  const r = await call("POST", "/admin/events", { auth: nashik, body: eventBody({ title_en: "Nashik future", start_date: inDays(5), end_date: inDays(6) }) });
+  assert.equal(r.status, 201);
+  const future = r.body.data;
+  created.push(future.id);
+  let data = await home();
+  assert.ok(!data.events.some((e) => e.id === future.id), "a pending event is not listed");
+  assert.ok(!data.districts.find((d) => d.code === "nashik").event_ids.includes(future.id), "nor counted on the map");
+
+  await call("POST", `/admin/events/${future.id}/review`, { body: { decision: "approved" } });
+  data = await home();
+  const card = data.events.find((e) => e.id === future.id);
+  assert.ok(card, "listed the moment it is approved");
+  assert.equal(card.phase, "upcoming");
+  assert.equal(card.bookable, true);
+  assert.equal(card.city_en, "Pune");
+  assert.ok(card.venue_en && card.start_date && card.end_date && card.event_time && card.quotas.general, "the card has what it shows");
+  assert.ok(data.districts.find((d) => d.code === "nashik").event_ids.includes(future.id), "and counted on the map");
+
+  // Ongoing multi-day events, and one ending later today, stay upcoming and bookable.
+  const ongoing = await approvedEvent({ title_en: "Ongoing", start_date: inDays(-2), end_date: inDays(1) });
+  const endsToday = await approvedEvent({ title_en: "Ends today", start_date: inDays(-1), end_date: today(), event_time: "All day" });
+  created.push(ongoing.id, endsToday.id);
+  const later = istClock(30);
+  if (later) {
+    const closingLater = await approvedEvent({ title_en: "Closes later", start_date: today(), end_date: today(), event_time: `12:00 AM - ${later}` });
+    created.push(closingLater.id);
+    assert.ok((await homeIds()).includes(closingLater.id), "an event closing later today is still listed");
+  }
+  data = await home();
+  for (const e of [ongoing, endsToday]) {
+    const c = data.events.find((x) => x.id === e.id);
+    assert.ok(c, `${e.title_en} is listed`);
+    assert.equal(c.phase, "live");
+    assert.equal(c.bookable, true);
+  }
+  assert.equal((await slots(ongoing.id)).state, "open", "and can be booked");
+
+  // One source of truth: every district's map count is its upcoming cards.
+  for (const d of data.districts) {
+    const cards = data.events.filter((e) => e.district_id === d.id).map((e) => e.id);
+    assert.deepEqual([...d.event_ids].sort(), [...cards].sort(), `${d.code}: map and list agree`);
+    assert.equal(d.event_count, cards.length);
+  }
+  const starts = data.events.map((e) => e.start_date);
+  assert.deepEqual(starts, [...starts].sort(), "soonest from date first");
+
+  for (const id of created) await call("DELETE", `/admin/events/${id}`);
+});
+
+test("CR-01 / QA-02: once its to date has passed in IST an event is a past event and cannot be booked", async () => {
+  const created = [];
+  const recent = await approvedEvent({ title_en: "Ended yesterday", start_date: inDays(-3), end_date: inDays(-1) });
+  const older = await approvedEvent({ title_en: "Ended last week", start_date: inDays(-12), end_date: inDays(-10) });
+  created.push(recent.id, older.id);
+  const earlier = istClock(-5);
+  let closed = null;
+  if (earlier && istClock(-10)) {
+    closed = await approvedEvent({ title_en: "Closed earlier today", start_date: today(), end_date: today(), event_time: `12:00 AM - ${earlier}` });
+    created.push(closed.id);
+  }
+
+  const data = await home();
+  for (const e of [recent, older, closed].filter(Boolean)) {
+    assert.ok(!data.events.some((x) => x.id === e.id), `${e.title_en} has left the upcoming list`);
+    assert.ok(!data.districts.some((d) => d.event_ids.includes(e.id)), `${e.title_en} is not an upcoming map count`);
+  }
+  const pastIds = data.past_events.map((e) => e.id);
+  assert.ok(pastIds.includes(recent.id) && pastIds.includes(older.id), "both are past events");
+  assert.ok(pastIds.indexOf(recent.id) < pastIds.indexOf(older.id), "most recently concluded first");
+  if (closed) assert.equal(pastIds[0], closed.id, "an event whose closing time has passed today is past");
+  const p = data.past_events.find((e) => e.id === recent.id);
+  assert.equal(p.phase, "completed");
+  assert.equal(p.bookable, false);
+  assert.ok(data.past_events.length <= 6, "the home page shows the latest six");
+  assert.ok(data.past_total >= pastIds.length);
+  const ends = data.past_events.map((e) => e.end_date);
+  assert.deepEqual(ends, [...ends].sort().reverse());
+
+  // Booking is refused, however it is attempted.
+  const s = await slots(recent.id);
+  assert.equal(s.bookable, false);
+  assert.equal(s.state, "closed");
+  assert.deepEqual(fieldsOf(await book({ event_id: recent.id })), ["event_id"]);
+
+  // The archive pages through every past event, newest first.
+  const all = await call("GET", "/public/events?phase=past&limit=2&page=1", { auth: null });
+  assert.equal(all.status, 200);
+  assert.equal(all.body.data.length, 2);
+  assert.equal(Number(all.res.headers.get("x-total-count")), data.past_total);
+  assert.ok(all.body.data.every((e) => e.phase === "completed"));
+  const current = await call("GET", "/public/events", { auth: null });
+  assert.ok(!current.body.data.some((e) => e.id === recent.id));
+
+  for (const id of created) await call("DELETE", `/admin/events/${id}`);
+});
+
+test("CR-02 / QA-03: event photos accept JPEG, JPG, PNG, WebP, HEIC and HEIF; HEIC / HEIF become JPEG", async () => {
+  const { default: sharp } = await import("sharp");
+  const { env } = await import("../src/config/env.js");
+  const image = sharp({ create: { width: 120, height: 80, channels: 3, background: "#c60" } });
+  const jpeg = await image.clone().jpeg().toBuffer();
+  const heic = readFileSync(new URL("./fixtures/photo.heic", import.meta.url));
+  const files = [
+    ["photo.jpeg", jpeg, "image/jpeg", "image/jpeg"],
+    ["photo.JPG", jpeg, "image/jpeg", "image/jpeg"],
+    ["photo.png", await image.clone().png().toBuffer(), "image/png", "image/png"],
+    ["photo.webp", await image.clone().webp().toBuffer(), "image/webp", "image/webp"],
+    ["photo.heic", heic, "image/heic", "image/jpeg"],
+    ["photo.HEIF", readFileSync(new URL("./fixtures/photo.heif", import.meta.url)), "image/heif", "image/jpeg"],
+    // Windows browsers send HEIC photos without a type.
+    ["IMG_0001.heic", heic, "", "image/jpeg"],
+  ];
+  let heicMediaId = null;
+  for (const [name, data, type, stored] of files) {
+    const form = new FormData();
+    form.append("file", new Blob([data], { type }), name);
+    const r = await call("POST", "/admin/event-media/photo", { auth: pune, form });
+    assert.equal(r.status, 201, `${name}: ${JSON.stringify(r.body)}`);
+    assert.equal(r.body.data.mime_type, stored, name);
+    const { rows: [m] } = await pool.query("SELECT filename FROM media_assets WHERE id = $1", [r.body.data.media_id]);
+    const meta = await sharp(path.join(env.upload.dir, "media", m.filename)).metadata();
+    assert.equal(meta.format, { "image/jpeg": "jpeg", "image/png": "png", "image/webp": "webp" }[stored], `${name} is stored as ${stored}`);
+    if (stored === "image/jpeg" && type !== "image/jpeg") {
+      assert.match(r.body.data.url, /\.jpg$/, "a converted photo is served as .jpg");
+      assert.equal(meta.width, 96);
+      heicMediaId = r.body.data.media_id;
+    }
+  }
+  assert.ok(!readdirSync(path.join(env.upload.dir, "media")).some((f) => f.endsWith(".upload")), "no temporary files are left");
+
+  // A converted photo is a valid event cover, shown on the public cards.
+  const ev = await approvedEvent({ title_en: "HEIC cover", start_date: inDays(20), end_date: inDays(21), cover_media_id: heicMediaId });
+  const card = (await home()).events.find((e) => e.id === ev.id);
+  assert.match(card.cover_url, /\.jpg$/);
+  // And a gallery photo of an event.
+  const form = new FormData();
+  form.append("file", new Blob([heic], { type: "image/heic" }), "gallery.heic");
+  form.append("event_id", String(ev.id));
+  const g = await call("POST", "/admin/event-media/photo", { auth: pune, form });
+  assert.equal(g.status, 201);
+  assert.equal((await call("GET", `/public/events/${ev.id}`, { auth: null })).body.data.gallery.length, 1);
+  await pool.query("UPDATE event_media SET deleted_at = NOW() WHERE event_id = $1", [ev.id]);
+  await call("DELETE", `/admin/events/${ev.id}`);
+});
+
+test("CR-02 / QA-04: other file types, fake images and photos over 10 MB are refused with a clear message", async () => {
+  const { env } = await import("../src/config/env.js");
+  const mediaDir = path.join(env.upload.dir, "media");
+  const before = readdirSync(mediaDir).length;
+  const send = (data, type, name) => {
+    const form = new FormData();
+    form.append("file", new Blob([data], { type }), name);
+    return call("POST", "/admin/event-media/photo", { auth: pune, form });
+  };
+  const gif = await send(Buffer.from("GIF89a\x01\x00\x01\x00"), "image/gif", "anim.gif");
+  assert.equal(gif.status, 422);
+  assert.match(gif.body.error.message, /Supported formats: JPEG, JPG, PNG, WebP, HEIC, HEIF \(Max 10 MB\)/);
+  assert.equal((await send(PDF, "application/pdf", "doc.pdf")).status, 422, "PDF is refused");
+  assert.equal((await send(PNG_1PX, "image/png", "photo.gif")).status, 422, "the extension must be supported too");
+  const fake = await send(Buffer.from("not really a photo"), "image/heic", "fake.heic");
+  assert.equal(fake.status, 422, "content that is not an image is refused");
+  assert.match(fake.body.error.message, /not a supported image/);
+  const big = await send(Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(10 * 1024 * 1024)]), "image/jpeg", "big.jpg");
+  assert.equal(big.status, 413);
+  assert.match(big.body.error.message, /larger than 10 MB/);
+  assert.equal(readdirSync(mediaDir).length, before, "refused files are not kept");
 });

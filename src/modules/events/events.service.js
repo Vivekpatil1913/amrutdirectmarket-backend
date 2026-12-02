@@ -5,17 +5,43 @@ import {
   cleanString, httpUrl, isoDate, likePattern, mobileNumber, optionalId, paginationQuery, requiredString,
 } from "../../lib/validators.js";
 import {
-  COVER_IMAGE_MAX_MB, COVER_IMAGE_TYPES, EVENT_APPROVAL_STATUSES, EVENT_STATUSES, QUOTA_TYPES, STORY_MAX_CHARS,
+  COVER_IMAGE_TYPES, EVENT_APPROVAL_STATUSES, EVENT_COVER_MAX_MB, EVENT_STATUSES, QUOTA_TYPES, STORY_MAX_CHARS,
 } from "../../lib/constants.js";
 import { audit } from "../../lib/audit.js";
 import { canModerate, districtInScope } from "../../middleware/auth.js";
 import { liveMedia } from "../../lib/media.js";
 import { setQuotaTotal } from "../registrations/slots.js";
 
-// Where an event is in its life, from its dates (computed, never stored).
+// Events run on Indian Standard Time. Every date comparison is made in IST
+// explicitly, never in the database server's own time zone (a UTC server
+// would otherwise move events between phases 5½ hours early or late).
+export const EVENT_TIME_ZONE = "Asia/Kolkata";
+export const TODAY_IST_SQL = `(NOW() AT TIME ZONE '${EVENT_TIME_ZONE}')::date`;
+
+// The closing time of the free-text "time of event" ("10:00 AM - 03:00 PM",
+// "6 pm", "09:00 - 18:00 hrs"), as minutes after midnight; NULL when it has
+// none that can be read. Only a last time with minutes or AM/PM counts, and
+// out-of-range values are ignored, so no wording can make the query fail.
+const END_MINUTES_SQL = `(SELECT CASE
+    WHEN t.m IS NULL OR (t.m[2] IS NULL AND t.m[3] IS NULL) THEN NULL
+    WHEN t.m[3] IS NOT NULL THEN CASE WHEN t.m[1]::int BETWEEN 1 AND 12 AND COALESCE(t.m[2], '0')::int < 60
+      THEN (t.m[1]::int % 12 + CASE WHEN lower(t.m[3]) = 'p' THEN 12 ELSE 0 END) * 60 + COALESCE(t.m[2], '0')::int END
+    WHEN t.m[1]::int < 24 AND t.m[2]::int < 60 THEN t.m[1]::int * 60 + t.m[2]::int
+  END FROM (SELECT regexp_match(COALESCE(e.event_time, ''),
+    '(\\d{1,2})(?:[:.](\\d{2}))?\\s*(?:([AaPp])\\.?\\s*[Mm]\\.?)?\\s*(?:hrs?|hours)?\\.?\\s*$') AS m) t)`;
+
+// When an event is over: its to date at its closing time in IST, or, without
+// a readable closing time (or one at midnight), the end of the to date
+// (23:59:59 IST).
+export const ENDS_AT_SQL = `((e.end_date::timestamp + COALESCE(NULLIF(${END_MINUTES_SQL}, 0), 1440) * INTERVAL '1 minute')
+  AT TIME ZONE '${EVENT_TIME_ZONE}')`;
+
+// Where an event is in its life, from its dates (computed, never stored): a
+// multi-day event stays "live" (and bookable) until its to date has ended in
+// IST, then becomes "completed" without anyone changing it.
 export const PHASE_SQL = `CASE WHEN e.status = 'cancelled' THEN 'cancelled'
-  WHEN CURRENT_DATE < e.start_date THEN 'upcoming'
-  WHEN CURRENT_DATE <= e.end_date THEN 'live'
+  WHEN ${TODAY_IST_SQL} < e.start_date THEN 'upcoming'
+  WHEN NOW() < ${ENDS_AT_SQL} THEN 'live'
   ELSE 'completed' END`;
 export const PHASES = ["upcoming", "live", "completed", "cancelled"];
 
@@ -142,8 +168,8 @@ async function resolveDistrict(data, scope) {
 // A new cover must suit the success-story carousel. Covers already saved are
 // left alone, so older events stay editable.
 function coverError(cover) {
-  if (!COVER_IMAGE_TYPES.includes(cover.mime_type)) return "Event photo must be a JPG, PNG or WebP image";
-  if (Number(cover.size_bytes) > COVER_IMAGE_MAX_MB * 1024 * 1024) return `Event photo can be at most ${COVER_IMAGE_MAX_MB} MB`;
+  if (!COVER_IMAGE_TYPES.includes(cover.mime_type)) return "Event photo must be a JPEG, JPG, PNG, WebP, HEIC or HEIF image";
+  if (Number(cover.size_bytes) > EVENT_COVER_MAX_MB * 1024 * 1024) return `Event photo can be at most ${EVENT_COVER_MAX_MB} MB`;
   return "";
 }
 
@@ -288,14 +314,30 @@ const PUBLIC_FROM = `FROM events e
 // Bookable = published, open for registration and not yet over.
 export const bookable = (e) => e.registration_open && (e.phase === "upcoming" || e.phase === "live");
 
-export async function listPublic({ phases = ["live", "upcoming"], district = "", limit = 24 } = {}) {
+// Current events (live and upcoming) soonest first; past (completed) events
+// most recently concluded first.
+const PUBLIC_ORDER = {
+  current: "e.start_date ASC, e.end_date ASC, e.id ASC",
+  past: "e.end_date DESC, e.start_date DESC, e.id DESC",
+};
+
+export async function listPublic({ phases = ["live", "upcoming"], district = "", limit = 24, offset = 0, order = "current" } = {}) {
   const rows = await query(
-    `SELECT ${PUBLIC_COLUMNS} ${PUBLIC_FROM}
+    `SELECT ${PUBLIC_COLUMNS}, ${ENDS_AT_SQL} AS ends_at ${PUBLIC_FROM}
        AND (${PHASE_SQL}) = ANY($1::text[]) AND ($2 = '' OR d.code = $2)
-     ORDER BY e.start_date ASC, e.id ASC LIMIT $3`,
-    [phases, district, limit]
+     ORDER BY ${PUBLIC_ORDER[order] ?? PUBLIC_ORDER.current} LIMIT $3 OFFSET $4`,
+    [phases, district, limit, offset]
   );
   return rows.map((e) => ({ ...e, bookable: bookable(e) }));
+}
+
+// How many public events are in the given phases (for "View all" links).
+export async function countPublic({ phases = ["completed"], district = "" } = {}) {
+  const row = await queryOne(
+    `SELECT COUNT(*)::int AS n ${PUBLIC_FROM} AND (${PHASE_SQL}) = ANY($1::text[]) AND ($2 = '' OR d.code = $2)`,
+    [phases, district]
+  );
+  return row.n;
 }
 
 // An event without a story uses the opening of its description.

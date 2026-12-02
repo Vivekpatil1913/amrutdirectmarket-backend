@@ -8,6 +8,7 @@ export const SECTION_TARGETS = [
   { value: "success-stories", label: "Success stories" },
   { value: "highlights", label: "Event highlights" },
   { value: "upcoming-events", label: "Upcoming events" },
+  { value: "past-events", label: "Past events" },
   { value: "events-by-district", label: "Events by district" },
 ];
 export const SECTION_TARGET_VALUES = SECTION_TARGETS.map((t) => t.value);
@@ -52,5 +53,8 @@ export const BOOKING_FILE_TYPES = { "application/pdf": ".pdf", "image/jpeg": ".j
 // An event's cover doubles as its success-story photo.
 export const COVER_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 export const COVER_IMAGE_MAX_MB = 3;
+// An event's own photo (cover). HEIC / HEIF uploads are stored as JPEG, so a
+// saved cover is always one of COVER_IMAGE_TYPES.
+export const EVENT_COVER_MAX_MB = 10;
 // Length of the story shown on the home-page carousel.
 export const STORY_MAX_CHARS = 100;
