@@ -58,7 +58,7 @@ async function bookableEvent(eventId, { publicOnly }) {
 }
 
 // Labels of the chosen product categories, at submission time.
-async function categoryLabels(ids) {
+export async function categoryLabels(ids) {
   const rows = await query(
     "SELECT id, name_mr, name_en FROM categories WHERE id = ANY($1::int[]) AND status = 'published' AND deleted_at IS NULL",
     [ids]
@@ -69,7 +69,7 @@ async function categoryLabels(ids) {
 }
 
 // The stored label of the chosen nature of business.
-function natureLabel(form, value) {
+export function natureLabel(form, value) {
   const o = form.fields.find((f) => f.key === "nature_of_business")?.options.find((x) => x.value === value);
   return o ? o.label_en || o.label_mr : value;
 }
@@ -122,7 +122,7 @@ async function assignSlot(tx, eventId, reserved) {
 
 // Inserts an application, taking a slot if one is free and waitlisting it
 // otherwise. Runs inside the caller's transaction.
-async function insertApplication(tx, data, extra, { label, nature, files = {}, source, meta, notes = "" }) {
+export async function insertApplication(tx, data, extra, { label, nature, files = {}, source, meta, notes = "" }) {
   const aadhaarHash = hashAadhaar(data.aadhaar);
   const dup = await tx.queryOne(
     `SELECT id FROM vendor_registrations
@@ -166,7 +166,7 @@ async function insertApplication(tx, data, extra, { label, nature, files = {}, s
 
 // Validation errors of the fixed fields and of the custom questions, together,
 // so the applicant sees every problem at once.
-function parseBooking(form, body, opts) {
+export function parseBooking(form, body, opts) {
   const errors = [];
   let data;
   let extra = {};

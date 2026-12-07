@@ -204,29 +204,34 @@ async function applyQuotas(tx, eventId, quotas) {
   if (errors.length) throw validation(errors);
 }
 
+// Inserts a validated event with its stall quotas, inside the caller's
+// transaction (shared by create and the bulk import). A district manager's
+// event goes to the approval queue; a moderator's is approved at once.
+export async function insertEvent(tx, districtId, data, user, { auditNote = "" } = {}) {
+  const approved = canModerate(user);
+  const row = await tx.queryOne(
+    `INSERT INTO events (district_id, title_mr, title_en, description_mr, description_en, venue_mr, venue_en,
+                         city_mr, city_en, start_date, end_date, event_time, venue_map_link, contact_phone,
+                         sponsor_name, sponsor_logo_media_id, status, registration_open, cover_media_id,
+                         approval_status, submitted_at, reviewed_by, reviewed_at, created_by, updated_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+             $20, NOW(), $21, $22, $23, $23) RETURNING id, approval_status`,
+    [districtId, ...columnValues(data), approved ? "approved" : "pending", approved ? user.id : null,
+      approved ? new Date() : null, user.id]
+  );
+  await applyQuotas(tx, row.id, data.quotas);
+  await audit(user, "create", "events", row.id,
+    `Created event "${data.title_en || data.title_mr}"${auditNote}${approved ? "" : " and sent it for approval"}`, tx);
+  return row;
+}
+
 // A district manager's event goes to the super admin's approval queue; one
 // created by a super admin is approved at once.
 export async function create(body, user, scope) {
   const data = parseOrThrow(eventSchema, body ?? {});
   const districtId = await resolveDistrict(data, scope);
   await assertImages(data);
-  const approved = canModerate(user);
-  const id = await transaction(async (tx) => {
-    const row = await tx.queryOne(
-      `INSERT INTO events (district_id, title_mr, title_en, description_mr, description_en, venue_mr, venue_en,
-                           city_mr, city_en, start_date, end_date, event_time, venue_map_link, contact_phone,
-                           sponsor_name, sponsor_logo_media_id, status, registration_open, cover_media_id,
-                           approval_status, submitted_at, reviewed_by, reviewed_at, created_by, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-               $20, NOW(), $21, $22, $23, $23) RETURNING id`,
-      [districtId, ...columnValues(data), approved ? "approved" : "pending", approved ? user.id : null,
-        approved ? new Date() : null, user.id]
-    );
-    await applyQuotas(tx, row.id, data.quotas);
-    await audit(user, "create", "events", row.id,
-      `Created event "${data.title_en || data.title_mr}"${approved ? "" : " and sent it for approval"}`, tx);
-    return row.id;
-  });
+  const id = await transaction(async (tx) => (await insertEvent(tx, districtId, data, user)).id);
   return getById(id, scope);
 }
 

@@ -6,6 +6,10 @@ import { uploadBookingFiles } from "../../middleware/upload.js";
 import { asyncHandler, paginated, parseOrThrow, success, validation } from "../../lib/errors.js";
 import { idParam } from "../../lib/validators.js";
 import * as service from "./registrations.service.js";
+import { applicantTemplate, importApplicants } from "./registrations.import.js";
+import { sendWorkbook, spreadsheetTooLarge, uploadSpreadsheet } from "../../lib/spreadsheet.js";
+
+const optionalEventId = (value) => (value ? parseOrThrow(idParam, String(value)) : null);
 
 const id = (req) => parseOrThrow(idParam, req.params.id);
 
@@ -50,6 +54,18 @@ adminRegistrations.use(requirePortal);
 adminRegistrations.get("/", asyncHandler(async (req, res) => {
   const { rows, total, page, pageSize } = await service.list(req.query, districtScope(req));
   return paginated(res, rows, total, page, pageSize);
+}));
+
+// Bulk import from Excel / CSV (before /:id). `event_id` is the event
+// chosen in the import window, used by rows that name none themselves.
+adminRegistrations.get("/import/template", asyncHandler(async (req, res) =>
+  sendWorkbook(res, await applicantTemplate(districtScope(req), optionalEventId(req.query.event_id)), "bajar-peth-applicants-template.xlsx")));
+
+adminRegistrations.post("/import", uploadSpreadsheet.single("file"), spreadsheetTooLarge, asyncHandler(async (req, res) => {
+  if (!req.file) throw validation([{ field: "file", message: "Choose an Excel or CSV file to import" }]);
+  return success(res, await importApplicants(req.file, req.user, districtScope(req), {
+    eventId: optionalEventId(req.body?.event_id), dryRun: req.body?.dry_run === "true",
+  }));
 }));
 
 adminRegistrations.get("/:id", asyncHandler(async (req, res) =>
