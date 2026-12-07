@@ -73,11 +73,16 @@ function cellText(cell) {
   return String(cell.v).replace(/ /g, " ").trim();
 }
 
-// Reads the first sheet (or the one named `sheetName`) into
-// [{ row, values: { key: text } }], one per non-empty row. `columns` is
-// [{ key, header, aliases }]; the header row is the first row naming at least
-// one known column. Unknown columns are ignored.
-export function readSheet(buffer, filename, columns, { sheetName } = {}) {
+// The sheet an import reads: the one named `sheetName` when the workbook
+// has it, otherwise the first.
+export function pickSheetName(names, sheetName) {
+  return (sheetName && names.find((n) => headerKey(n) === headerKey(sheetName))) || names[0];
+}
+
+// A workbook file as a grid: [{ row, cells }] for every row holding a value,
+// `row` being the sheet's 1-based row number and `cells` the text of each
+// column (index 0 = column A).
+export function sheetGrid(buffer, filename, { sheetName } = {}) {
   const ext = path.extname(filename ?? "").toLowerCase();
   let wb;
   try {
@@ -89,47 +94,117 @@ export function readSheet(buffer, filename, columns, { sheetName } = {}) {
   } catch {
     throw invalidFile("The file could not be read. Save it as .xlsx, .xls or .csv and try again.");
   }
-  const name = (sheetName && wb.SheetNames.find((n) => headerKey(n) === headerKey(sheetName))) || wb.SheetNames[0];
+  const name = pickSheetName(wb.SheetNames, sheetName);
   const sheet = name && wb.Sheets[name];
   if (!sheet || !sheet["!ref"]) throw invalidFile("The file has no rows");
 
   const range = XLSX.utils.decode_range(sheet["!ref"]);
+  const grid = [];
+  for (let r = range.s.r; r <= range.e.r; r += 1) {
+    const cells = [];
+    for (let c = range.s.c; c <= range.e.c; c += 1) {
+      const v = cellText(sheet[XLSX.utils.encode_cell({ r, c })]);
+      if (v !== "") cells[c] = v;
+    }
+    if (cells.length) grid.push({ row: r + 1, cells: Array.from(cells, (v) => v ?? "") });
+    if (grid.length > IMPORT_MAX_ROWS + GRID_SPARE_ROWS) throw tooManyRows();
+  }
+  return grid;
+}
+
+// Rows above the data a sheet may hold (title lines, the headings).
+export const GRID_SPARE_ROWS = 10;
+const tooManyRows = () => invalidFile(`A file can hold at most ${IMPORT_MAX_ROWS} rows; split it into smaller files`);
+
+// A grid (from a file, or sent as JSON by the admin panel) as
+// [{ row, values: { key: text } }], one per non-empty data row. `columns` is
+// [{ key, header, aliases }]; the header row is the first of the sheet's
+// first 10 rows naming at least two known columns. Unknown columns are ignored.
+export function gridRows(grid, columns) {
+  if (!grid.length) throw invalidFile("The file has no rows");
   const byHeader = new Map();
   for (const c of columns) for (const h of [c.header, ...(c.aliases ?? [])]) byHeader.set(headerKey(h), c.key);
 
-  // The header row: the first of the first 10 rows naming a known column.
-  let headerRow = -1;
+  let header = null;
   let map = new Map();
-  for (let r = range.s.r; r <= Math.min(range.e.r, range.s.r + 9) && headerRow < 0; r += 1) {
+  for (const line of grid) {
+    if (line.row > grid[0].row + 9) break;
     const found = new Map();
-    for (let c = range.s.c; c <= range.e.c; c += 1) {
-      const key = byHeader.get(headerKey(cellText(sheet[XLSX.utils.encode_cell({ r, c })])));
+    line.cells.forEach((text, c) => {
+      const key = byHeader.get(headerKey(text));
       if (key && ![...found.values()].includes(key)) found.set(c, key);
-    }
+    });
     if (found.size >= 2) {
-      headerRow = r;
+      header = line;
       map = found;
+      break;
     }
   }
-  if (headerRow < 0) {
+  if (!header) {
     throw invalidFile("The column headings were not found. Download the sample template and keep its first row of headings.");
   }
 
   const rows = [];
-  for (let r = headerRow + 1; r <= range.e.r; r += 1) {
+  for (const line of grid) {
+    if (line.row <= header.row) continue;
     const values = {};
     let any = false;
     for (const [c, key] of map) {
-      const v = cellText(sheet[XLSX.utils.encode_cell({ r, c })]);
+      const v = line.cells[c] ?? "";
       values[key] = v;
       if (v !== "") any = true;
     }
     if (!any) continue;
-    rows.push({ row: r + 1, values });
-    if (rows.length > IMPORT_MAX_ROWS) throw invalidFile(`A file can hold at most ${IMPORT_MAX_ROWS} rows; split it into smaller files`);
+    rows.push({ row: line.row, values });
+    if (rows.length > IMPORT_MAX_ROWS) throw tooManyRows();
   }
   if (!rows.length) throw invalidFile("The file has no data rows below the headings");
   return { rows, headers: [...map.values()] };
+}
+
+// Reads the first sheet (or the one named `sheetName`) of a file into
+// [{ row, values: { key: text } }] (see gridRows).
+export function readSheet(buffer, filename, columns, { sheetName } = {}) {
+  return gridRows(sheetGrid(buffer, filename, { sheetName }), columns);
+}
+
+// The rows of an import source: an uploaded file (multer's { buffer,
+// originalname }) or a grid the admin panel read from the file itself
+// ({ grid, fileName }).
+export function importRows(source, columns, { sheetName } = {}) {
+  return source.grid ? gridRows(source.grid, columns) : readSheet(source.buffer, source.originalname, columns, { sheetName });
+}
+export const importFileName = (source) => String(source.fileName ?? source.originalname ?? "uploaded file").slice(0, 200);
+
+// A cell sent as JSON as the text a file cell gives: numbers as their digits
+// (Aadhaar, mobile), true / false as TRUE / FALSE, null as "".
+export function jsonCellText(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "number") return Number.isFinite(v) ? numberText(v) : "";
+  if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
+  return String(v).replace(/ /g, " ");
+}
+
+// Segments sent as JSON ([{ row, col, cells }], in order) as a grid. A row
+// may come in several segments, a long cell in several pieces (the same row
+// and column again): the pieces are joined in the order they came, so no
+// single request has to carry a whole row.
+export function gridFromSegments(segments) {
+  const byRow = new Map();
+  for (const { row, col = 0, cells } of segments) {
+    let line = byRow.get(row);
+    if (!line) byRow.set(row, (line = []));
+    cells.forEach((v, i) => {
+      line[col + i] = (line[col + i] ?? "") + jsonCellText(v);
+    });
+  }
+  if (byRow.size > IMPORT_MAX_ROWS + GRID_SPARE_ROWS) throw tooManyRows();
+  const grid = [];
+  for (const [row, line] of [...byRow].sort((a, b) => a[0] - b[0])) {
+    const cells = Array.from(line, (v) => String(v ?? "").trim());
+    if (cells.some((v) => v !== "")) grid.push({ row, cells });
+  }
+  return grid;
 }
 
 const invalidFile = (message) => new AppError("VALIDATION_ERROR", message, 422, [{ field: "file", message }]);

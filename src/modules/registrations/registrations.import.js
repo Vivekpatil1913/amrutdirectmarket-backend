@@ -4,7 +4,7 @@ import { audit } from "../../lib/audit.js";
 import { CASTE_CATEGORIES } from "../../lib/constants.js";
 import { hashAadhaar, normalizeUdyam, UDYAM_RE } from "../../lib/identity.js";
 import {
-  buildWorkbook, digitText, looseKey, newImportBatch, normalizeText, parseDate, readSheet, summarize,
+  buildWorkbook, digitText, looseKey, newImportBatch, importFileName, importRows, normalizeText, parseDate, summarize,
 } from "../../lib/spreadsheet.js";
 import { getForm } from "../forms/forms.service.js";
 import { PHASE_SQL } from "../events/events.service.js";
@@ -215,7 +215,8 @@ function conflictMessage(c, event) {
     : `Already registered in ${eventLabel(c)} on overlapping dates (${c.reference_no}, same ${by})`;
 }
 
-export async function importApplicants(file, user, scope, { eventId = null, dryRun = false } = {}) {
+// `source` is an uploaded file or a grid sent as JSON (see importRows).
+export async function importApplicants(source, user, scope, { eventId = null, dryRun = false } = {}) {
   const events = await eventsFor(scope);
   let fallback = null;
   if (eventId) {
@@ -223,7 +224,7 @@ export async function importApplicants(file, user, scope, { eventId = null, dryR
     if (!fallback) throw notFound("Event");
     if (fallback.status === "cancelled") throw validation([{ field: "event_id", message: "This event is cancelled" }]);
   }
-  const { rows } = readSheet(file.buffer, file.originalname, APPLICANT_COLUMNS, { sheetName: "Applicants" });
+  const { rows } = importRows(source, APPLICANT_COLUMNS, { sheetName: "Applicants" });
   const form = await getForm("vendor_registration");
   const ctx = {
     events, fallback,
@@ -326,7 +327,7 @@ export async function importApplicants(file, user, scope, { eventId = null, dryR
   const summary = summarize(results, { dryRun, batch });
   if (!dryRun && summary.imported) {
     await audit(user, "import", "vendor_registrations", null,
-      `Bulk imported ${summary.imported} applicant(s) from ${file.originalname} as ${batch} (${summary.skipped} skipped, ${summary.failed} failed)`);
+      `Bulk imported ${summary.imported} applicant(s) from ${importFileName(source)} as ${batch} (${summary.skipped} skipped, ${summary.failed} failed)`);
   }
   return summary;
 }

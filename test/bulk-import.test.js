@@ -574,3 +574,150 @@ test("entry source: imported records are flagged with their upload's batch; sing
   const pub = (await call("GET", `/public/events/${imported.id}`, { auth: null })).body.data;
   assert.equal(pub.is_imported, undefined);
 });
+
+// ── JSON transport (the admin panel reads the file in the browser) ──────────
+// Production's firewall refuses request bodies over 8 KB, so the panel sends
+// the sheet's cells as JSON segments, in pieces when needed. These tests send
+// the same files that way and expect exactly what the file upload gives.
+
+// The grid of a file as segments in pieces of at most `budget` bytes: whole
+// rows when they fit, else cell by cell, a long cell in several pieces.
+function pieces(grid, budget) {
+  const size = (v) => Buffer.byteLength(JSON.stringify(v));
+  const out = [];
+  let cur = [];
+  let used = 0;
+  const push = (seg) => {
+    const n = size(seg) + 1;
+    if (cur.length && used + n > budget) {
+      out.push(cur);
+      cur = [];
+      used = 0;
+    }
+    cur.push(seg);
+    used += n;
+  };
+  for (const { row, cells } of grid) {
+    if (size({ row, col: 0, cells }) <= budget) {
+      push({ row, col: 0, cells });
+      continue;
+    }
+    cells.forEach((text, col) => {
+      if (text === "") return;
+      const chars = Array.from(text);
+      for (let i = 0; i < chars.length; i += 20) push({ row, col, cells: [chars.slice(i, i + 20).join("")] });
+    });
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+async function sendJson(url, buffer, { name = "import.xlsx", auth = admin, fields = {}, sheetName, budget = 700, inline = false } = {}) {
+  const { sheetGrid } = await import("../src/lib/spreadsheet.js");
+  const grid = sheetGrid(buffer, name, { sheetName });
+  const body = { file_name: name, ...fields };
+  if (fields.dry_run !== undefined) body.dry_run = fields.dry_run === "true" || fields.dry_run === true;
+  if (inline) return call("POST", url, { auth, body: { ...body, rows: grid.map((g) => ({ row: g.row, col: 0, cells: g.cells })) } });
+  let uploadId;
+  for (const segments of pieces(grid, budget)) {
+    const r = await call("POST", `${url}/chunks`, { auth, body: { upload_id: uploadId, segments } });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    uploadId = r.body.data.upload_id;
+  }
+  const r = await call("POST", url, { auth, body: { ...body, upload_id: uploadId } });
+  r.uploadId = uploadId;
+  return r;
+}
+
+// Summaries without what differs from one upload to the next.
+const comparable = (s) => ({ ...s, batch: null, rows: s.rows.map(({ id, ...r }) => r) });
+
+test("JSON import: the same file gives the same summary as the file upload, sent whole or in pieces", async () => {
+  const ev = await makeEvent({ title_en: "Json target", start_date: inDays(120), end_date: inDays(121) });
+  const dup = aadhaar();
+  const eventsFile = workbook("Events", EVENT_HEADERS, [
+    eventRow({ title_en: "Json Ev", title_mr: "जेसन पेठ", from: ddmmyyyy(inDays(122)), to: ddmmyyyy(inDays(123)), desc_mr: "मराठी ".repeat(60) }),
+    eventRow({ title_en: "Json Ev", title_mr: "जेसन पेठ", from: ddmmyyyy(inDays(123)), to: ddmmyyyy(inDays(124)) }), // overlaps row 2
+    eventRow({ title_en: "Bad", title_mr: "", mobile: "12", stalls: "x" }),
+  ], {
+    // A real date cell and a number cell, as Excel stores them.
+    mutate: (ws) => { ws.C4 = { t: "n", v: 46400, z: "dd-mm-yyyy" }; ws.K4 = { t: "n", v: 9822012345 }; },
+  });
+  const viaFile = await upload("/admin/events/import", eventsFile, { fields: { dry_run: "true" } });
+  const viaJson = await sendJson("/admin/events/import", eventsFile, { fields: { dry_run: "true" }, sheetName: "Events" });
+  const viaInline = await sendJson("/admin/events/import", eventsFile, { fields: { dry_run: "true" }, sheetName: "Events", inline: true });
+  assert.equal(viaJson.status, 200, JSON.stringify(viaJson.body));
+  assert.deepEqual(comparable(viaJson.body.data), comparable(viaFile.body.data));
+  assert.deepEqual(comparable(viaInline.body.data), comparable(viaFile.body.data));
+  assert.deepEqual([viaJson.body.data.imported, viaJson.body.data.skipped, viaJson.body.data.failed], [1, 1, 1]);
+
+  const appsFile = workbook("Applicants", APPLICANT_HEADERS, [
+    applicantRow({ aadhaar: dup }),
+    applicantRow({ aadhaar: dup }), // same Aadhaar, same event
+    applicantRow({ aadhaar: "1234", stall: "Nope" }),
+  ], { csv: true });
+  const fields = { event_id: ev.id, dry_run: "true" };
+  const aFile = await upload("/admin/registrations/import", appsFile, { name: "a.csv", fields });
+  const aJson = await sendJson("/admin/registrations/import", appsFile, { name: "a.csv", fields, budget: 400 });
+  assert.equal(aJson.status, 200, JSON.stringify(aJson.body));
+  assert.deepEqual(comparable(aJson.body.data), comparable(aFile.body.data));
+  assert.deepEqual([aJson.body.data.imported, aJson.body.data.skipped, aJson.body.data.failed], [1, 1, 1]);
+});
+
+test("JSON import: imports for real, flags the records, then forgets the upload", async () => {
+  const ev = await makeEvent({ title_en: "Json real", start_date: inDays(130), end_date: inDays(130) });
+  const r = await sendJson("/admin/registrations/import", workbook("Applicants", APPLICANT_HEADERS, [applicantRow(), applicantRow()]),
+    { fields: { event_id: ev.id }, name: "real.xlsx" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.imported, 2);
+  assert.match(r.body.data.batch, /^IMP-/);
+  const app = (await call("GET", `/admin/registrations/${r.body.data.rows[0].id}`)).body.data;
+  assert.equal(app.is_imported, true);
+  assert.equal(app.import_batch, r.body.data.batch);
+  const logged = await pool.query("SELECT 1 FROM activity_logs WHERE summary LIKE $1", [`%from real.xlsx as ${r.body.data.batch}%`]);
+  assert.equal(logged.rowCount, 1, "the audit trail names the file");
+
+  // The pieces are gone: the same upload cannot be imported twice.
+  const again = await call("POST", "/admin/registrations/import", { body: { upload_id: r.uploadId, event_id: ev.id } });
+  assert.equal(again.status, 404);
+  assert.equal(again.body.error.code, "IMPORT_UPLOAD_NOT_FOUND");
+  assert.equal((await pool.query("SELECT COUNT(*)::int n FROM import_upload_parts WHERE upload_id = $1", [r.uploadId])).rows[0].n, 0);
+
+  // A dry run keeps them, so "Import" after "Validate" sends nothing again.
+  const evRows = workbook("Events", EVENT_HEADERS, [eventRow({ title_en: "Json kept", title_mr: "ठेवले", from: ddmmyyyy(inDays(131)), to: ddmmyyyy(inDays(131)) })]);
+  const dry = await sendJson("/admin/events/import", evRows, { fields: { dry_run: "true" } });
+  assert.equal(dry.body.data.imported, 1);
+  const real = await call("POST", "/admin/events/import", { body: { upload_id: dry.uploadId, file_name: "import.xlsx" } });
+  assert.equal(real.status, 200);
+  assert.equal(real.body.data.dry_run, false);
+  assert.equal(real.body.data.imported, 1);
+  assert.equal((await call("GET", `/admin/events/${real.body.data.rows[0].id}`)).body.data.entry_source, "bulk_import");
+});
+
+test("JSON import: uploads are private to their user and kind; bad payloads are refused clearly", async () => {
+  const file = workbook("Events", EVENT_HEADERS, [eventRow({ title_en: "Private", district: "Pune", from: ddmmyyyy(inDays(140)), to: ddmmyyyy(inDays(140)) })]);
+  const dry = await sendJson("/admin/events/import", file, { fields: { dry_run: "true" } });
+  // Another user, or the applicants import, cannot read this upload.
+  assert.equal((await call("POST", "/admin/events/import", { auth: pune, body: { upload_id: dry.uploadId, dry_run: true } })).status, 404);
+  assert.equal((await call("POST", "/admin/registrations/import", { body: { upload_id: dry.uploadId, dry_run: true } })).status, 404);
+  assert.equal((await call("POST", "/admin/events/import/chunks", { auth: pune, body: { upload_id: dry.uploadId, segments: [{ row: 1, cells: ["x"] }] } })).status, 404);
+
+  const bad = async (url, body) => {
+    const r = await call("POST", url, { body });
+    assert.equal(r.status, 422, `${url} ${JSON.stringify(body)} → ${r.status} ${JSON.stringify(r.body)}`);
+    return r.body.error.details;
+  };
+  assert.equal((await bad("/admin/events/import", {}))[0].message, "Choose an Excel or CSV file to import");
+  await bad("/admin/events/import", { rows: [] });
+  await bad("/admin/events/import/chunks", { segments: [{ row: 0, cells: ["x"] }] });
+  await bad("/admin/events/import/chunks", { segments: [{ row: 1, cells: [{ x: 1 }] }] });
+  await bad("/admin/events/import/chunks", { upload_id: "not-a-uuid", segments: [{ row: 1, cells: ["x"] }] });
+  await bad("/admin/events/import/chunks", { segments: [{ row: 1, col: 199, cells: ["a", "b"] }] });
+  assert.match((await bad("/admin/events/import", { rows: [{ row: 1, cells: ["just", "text"] }] }))[0].message, /column headings were not found/);
+  assert.match((await bad("/admin/events/import", { rows: [{ row: 1, cells: EVENT_HEADERS }] }))[0].message, /no data rows/);
+  const tooMany = Array.from({ length: 1012 }, (_, i) => ({ row: i + 1, cells: i ? ["a", "b"] : EVENT_HEADERS }));
+  assert.match((await bad("/admin/events/import", { rows: tooMany }))[0].message, /at most 1000 rows/);
+
+  // Signed out: 401 as for any admin call.
+  assert.equal((await call("POST", "/admin/events/import/chunks", { auth: null, body: { segments: [{ row: 1, cells: ["x"] }] } })).status, 401);
+});

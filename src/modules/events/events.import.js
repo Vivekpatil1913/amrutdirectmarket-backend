@@ -3,7 +3,7 @@ import { issuesOf } from "../../lib/errors.js";
 import { audit } from "../../lib/audit.js";
 import { EVENT_STATUSES } from "../../lib/constants.js";
 import {
-  buildWorkbook, looseKey, newImportBatch, normalizeText, parseBool, parseDate, readSheet, summarize,
+  buildWorkbook, importFileName, importRows, looseKey, newImportBatch, normalizeText, parseBool, parseDate, summarize,
 } from "../../lib/spreadsheet.js";
 import { ImageUrlError, importImage } from "../../lib/remoteImage.js";
 import { eventSchema, insertEvent } from "./events.service.js";
@@ -160,8 +160,9 @@ async function existingDuplicate(db, key) {
 const fmt = (iso) => iso.split("-").reverse().join("-");
 const span = (s, e) => (s === e ? fmt(s) : `${fmt(s)} to ${fmt(e)}`);
 
-export async function importEvents(file, user, scope, { dryRun = false } = {}) {
-  const { rows } = readSheet(file.buffer, file.originalname, EVENT_COLUMNS, { sheetName: "Events" });
+// `source` is an uploaded file or a grid sent as JSON (see importRows).
+export async function importEvents(source, user, scope, { dryRun = false } = {}) {
+  const { rows } = importRows(source, EVENT_COLUMNS, { sheetName: "Events" });
   const districts = await districtsFor(scope);
   const batch = newImportBatch();
   const accepted = []; // rows of this file already imported (or valid in a dry run)
@@ -250,7 +251,7 @@ export async function importEvents(file, user, scope, { dryRun = false } = {}) {
   const summary = summarize(results, { dryRun, batch });
   if (!dryRun && summary.imported) {
     await audit(user, "import", "events", null,
-      `Bulk imported ${summary.imported} event(s) from ${file.originalname} as ${batch} (${summary.skipped} skipped, ${summary.failed} failed)`);
+      `Bulk imported ${summary.imported} event(s) from ${importFileName(source)} as ${batch} (${summary.skipped} skipped, ${summary.failed} failed)`);
   }
   return summary;
 }

@@ -5,6 +5,7 @@ import { idParam } from "../../lib/validators.js";
 import * as service from "./events.service.js";
 import { eventTemplate, importEvents } from "./events.import.js";
 import { sendWorkbook, spreadsheetTooLarge, uploadSpreadsheet } from "../../lib/spreadsheet.js";
+import { discardUpload, jsonImportSource, stageChunk } from "../../lib/importUploads.js";
 
 // District managers manage their own district's events, divisional managers
 // their division's and super admins every district's. The scope is applied inside the service on every query.
@@ -22,9 +23,21 @@ router.get("/", asyncHandler(async (req, res) => {
 router.get("/import/template", asyncHandler(async (req, res) =>
   sendWorkbook(res, await eventTemplate(districtScope(req)), "bajar-peth-events-template.xlsx")));
 
+// The admin panel reads the file in the browser and sends its cells as JSON
+// (in pieces to /import/chunks when they would not fit in one small
+// request); a multipart file upload is still accepted.
+router.post("/import/chunks", asyncHandler(async (req, res) =>
+  success(res, await stageChunk("events", req.user, req.body), 201)));
+
 router.post("/import", uploadSpreadsheet.single("file"), spreadsheetTooLarge, asyncHandler(async (req, res) => {
-  if (!req.file) throw validation([{ field: "file", message: "Choose an Excel or CSV file to import" }]);
-  return success(res, await importEvents(req.file, req.user, districtScope(req), { dryRun: req.body?.dry_run === "true" }));
+  if (req.file) {
+    return success(res, await importEvents(req.file, req.user, districtScope(req), { dryRun: req.body?.dry_run === "true" }));
+  }
+  if (req.is("multipart/form-data")) throw validation([{ field: "file", message: "Choose an Excel or CSV file to import" }]);
+  const { source, dryRun, uploadId } = await jsonImportSource("events", req.user, req.body);
+  const summary = await importEvents(source, req.user, districtScope(req), { dryRun });
+  if (!dryRun) await discardUpload("events", req.user, uploadId);
+  return success(res, summary);
 }));
 
 router.get("/:id", asyncHandler(async (req, res) =>

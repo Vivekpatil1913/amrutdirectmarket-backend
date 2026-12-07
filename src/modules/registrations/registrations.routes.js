@@ -8,6 +8,7 @@ import { idParam } from "../../lib/validators.js";
 import * as service from "./registrations.service.js";
 import { applicantTemplate, importApplicants } from "./registrations.import.js";
 import { sendWorkbook, spreadsheetTooLarge, uploadSpreadsheet } from "../../lib/spreadsheet.js";
+import { discardUpload, jsonImportSource, stageChunk } from "../../lib/importUploads.js";
 
 const optionalEventId = (value) => (value ? parseOrThrow(idParam, String(value)) : null);
 
@@ -61,11 +62,22 @@ adminRegistrations.get("/", asyncHandler(async (req, res) => {
 adminRegistrations.get("/import/template", asyncHandler(async (req, res) =>
   sendWorkbook(res, await applicantTemplate(districtScope(req), optionalEventId(req.query.event_id)), "bajar-peth-applicants-template.xlsx")));
 
+// The admin panel reads the file in the browser and sends its cells as JSON
+// (in pieces to /import/chunks when they would not fit in one small
+// request); a multipart file upload is still accepted.
+adminRegistrations.post("/import/chunks", asyncHandler(async (req, res) =>
+  success(res, await stageChunk("applicants", req.user, req.body), 201)));
+
 adminRegistrations.post("/import", uploadSpreadsheet.single("file"), spreadsheetTooLarge, asyncHandler(async (req, res) => {
-  if (!req.file) throw validation([{ field: "file", message: "Choose an Excel or CSV file to import" }]);
-  return success(res, await importApplicants(req.file, req.user, districtScope(req), {
-    eventId: optionalEventId(req.body?.event_id), dryRun: req.body?.dry_run === "true",
-  }));
+  const eventId = optionalEventId(req.body?.event_id);
+  if (req.file) {
+    return success(res, await importApplicants(req.file, req.user, districtScope(req), { eventId, dryRun: req.body?.dry_run === "true" }));
+  }
+  if (req.is("multipart/form-data")) throw validation([{ field: "file", message: "Choose an Excel or CSV file to import" }]);
+  const { source, dryRun, uploadId } = await jsonImportSource("applicants", req.user, req.body);
+  const summary = await importApplicants(source, req.user, districtScope(req), { eventId, dryRun });
+  if (!dryRun) await discardUpload("applicants", req.user, uploadId);
+  return success(res, summary);
 }));
 
 adminRegistrations.get("/:id", asyncHandler(async (req, res) =>
