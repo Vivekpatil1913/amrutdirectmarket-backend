@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import path from "path";
 import multer from "multer";
 import * as XLSX from "xlsx";
@@ -211,11 +212,19 @@ export function sendWorkbook(res, buffer, filename) {
   return res.send(buffer);
 }
 
+// The id stamped on every record of one upload (records.import_batch), e.g.
+// IMP-20261207-4F9A2C, so the records of an upload can be found together.
+export function newImportBatch(now = new Date()) {
+  const ist = new Date(now.getTime() + 330 * 60000).toISOString().slice(0, 10).replace(/-/g, "");
+  return `IMP-${ist}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+}
+
 // The summary every import returns: one entry per data row.
-export function summarize(results, { dryRun }) {
+export function summarize(results, { dryRun, batch = null }) {
   const count = (s) => results.filter((r) => r.status === s).length;
   return {
     dry_run: dryRun,
+    batch: dryRun ? null : batch,
     total: results.length,
     imported: count("imported"),
     skipped: count("skipped"),

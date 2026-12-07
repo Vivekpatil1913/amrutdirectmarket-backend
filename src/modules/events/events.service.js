@@ -96,16 +96,23 @@ export const reviewSchema = z
   })
   .refine((v) => v.decision === "approved" || v.note.length > 0, { message: "Give a reason for rejecting", path: ["note"] });
 
+// "bulk_import" or "manual", from the is_imported flag (set by the bulk import only).
+export const EVENT_ENTRY_SOURCES = ["bulk_import", "manual"];
+
 const listQuery = z.object({
   ...paginationQuery,
   district: z.union([z.coerce.number().int().positive(), z.literal("")]).optional().default(""),
   status: z.union([z.enum(EVENT_STATUSES), z.literal("")]).optional().default(""),
   phase: z.union([z.enum(PHASES), z.literal("")]).optional().default(""),
   approval: z.union([z.enum(EVENT_APPROVAL_STATUSES), z.literal("")]).optional().default(""),
+  // How the event was created: bulk_import (Excel / CSV) or manual (the form).
+  source: z.union([z.enum(EVENT_ENTRY_SOURCES), z.literal("")]).optional().default(""),
+  batch: z.string().trim().max(40).optional().default(""),
   sort: z.enum(["start_date", "created_at", "title_en", "submitted_at"]).optional().default("start_date"),
 });
 
 const SELECT = `SELECT e.*, ${PHASE_SQL} AS phase, ${QUOTAS_SQL} AS quotas,
+    CASE WHEN e.is_imported THEN 'bulk_import' ELSE 'manual' END AS entry_source,
     d.name_mr AS district_name_mr, d.name_en AS district_name_en, d.code AS district_code,
     m.url AS cover_url, sl.url AS sponsor_logo_url,
     (SELECT COALESCE(SUM(q.total), 0) FROM event_stall_quotas q WHERE q.event_id = e.id)::int AS total_stalls,
@@ -130,6 +137,8 @@ export async function list(rawQuery, scope) {
   if (q.district) add(q.district, "e.district_id = $?");
   if (q.status) add(q.status, "e.status = $?");
   if (q.approval) add(q.approval, "e.approval_status = $?");
+  if (q.source) add(q.source === "bulk_import", "e.is_imported = $?");
+  if (q.batch) add(q.batch, "e.import_batch = $?");
   if (q.phase) add(q.phase, `(${PHASE_SQL}) = $?`);
   if (q.search) add(likePattern(q.search), "(e.title_mr ILIKE $? OR e.title_en ILIKE $? OR e.venue_mr ILIKE $? OR e.venue_en ILIKE $?)");
 

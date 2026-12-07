@@ -503,3 +503,74 @@ test("single entry still works alongside the import (no regression)", async () =
   const ev2 = await makeEvent({ title_en: "Single 2", start_date: inDays(66), end_date: inDays(66) });
   assert.equal(ev2.approval_status, "approved");
 });
+
+test("entry source: imported records are flagged with their upload's batch; single entries and public bookings are not", async () => {
+  // Manual entries (the forms) are never marked as imported.
+  const manualEvent = await makeEvent({ title_en: "Manual source", start_date: inDays(100), end_date: inDays(100) });
+  assert.equal(manualEvent.is_imported, false);
+  assert.equal(manualEvent.import_batch, "");
+  assert.equal(manualEvent.entry_source, "manual");
+  const manualApp = await call("POST", "/admin/registrations", {
+    body: {
+      event_id: manualEvent.id, quota_type: "general", name: "Manual Person", business_name: "Manual Biz", nature_of_business: "food_processing",
+      product_categories: [categories[0].id], aadhaar: aadhaar(), caste_category: "open", phone: phone(),
+    },
+  });
+  assert.equal(manualApp.status, 201);
+  assert.equal(manualApp.body.data.entry_source, "manual");
+  assert.equal(manualApp.body.data.is_imported, false);
+  const online = await call("POST", "/public/registrations", {
+    auth: null,
+    body: {
+      event_id: manualEvent.id, name: "Online Person", business_name: "Online Biz", nature_of_business: "food_processing",
+      product_categories: [categories[0].id], aadhaar: aadhaar(), caste_category: "open", phone: phone(), consent: true,
+    },
+  });
+  assert.equal(online.status, 201, JSON.stringify(online.body));
+
+  // A dry run marks nothing and has no batch.
+  const dry = await importEvents([eventRow({ title_en: "Src dry", title_mr: "स्रोत", from: ddmmyyyy(inDays(101)), to: ddmmyyyy(inDays(101)) })], { fields: { dry_run: "true" } });
+  assert.equal(dry.body.data.batch, null);
+
+  const ev = await importEvents([
+    eventRow({ title_en: "Src imported", title_mr: "स्रोत", from: ddmmyyyy(inDays(101)), to: ddmmyyyy(inDays(101)) }),
+    eventRow({ title_en: "Src imported 2", title_mr: "स्रोत २", from: ddmmyyyy(inDays(102)), to: ddmmyyyy(inDays(102)) }),
+  ]);
+  const batch = ev.body.data.batch;
+  assert.match(batch, /^IMP-\d{8}-[0-9A-F]{6}$/);
+  const imported = (await call("GET", `/admin/events/${ev.body.data.rows[0].id}`)).body.data;
+  assert.equal(imported.is_imported, true);
+  assert.equal(imported.import_batch, batch);
+  assert.equal(imported.entry_source, "bulk_import");
+
+  const apps = await importApplicants([applicantRow({ event_id: manualEvent.id }), applicantRow({ event_id: manualEvent.id })]);
+  const appBatch = apps.body.data.batch;
+  assert.notEqual(appBatch, batch, "every upload has its own batch");
+  const app = (await call("GET", `/admin/registrations/${apps.body.data.rows[0].id}`)).body.data;
+  assert.equal(app.entry_source, "bulk_import");
+  assert.equal(app.import_batch, appBatch);
+  assert.equal(app.source, "manager", "the existing source column is unchanged");
+
+  // List filters: events bulk_import / manual (and by batch).
+  const list = async (url) => (await call("GET", url)).body;
+  const evImported = await list("/admin/events?source=bulk_import&limit=100");
+  assert.ok(evImported.data.length > 0 && evImported.data.every((e) => e.is_imported && e.entry_source === "bulk_import"));
+  const evManual = await list("/admin/events?source=manual&limit=100");
+  assert.ok(evManual.data.some((e) => e.id === manualEvent.id) && evManual.data.every((e) => !e.is_imported));
+  const all = await list("/admin/events?limit=1");
+  assert.equal(all.meta.total, evImported.meta.total + evManual.meta.total, "the two sources partition the list");
+  assert.equal((await list(`/admin/events?batch=${batch}`)).meta.total, 2);
+  assert.equal((await call("GET", "/admin/events?source=nonsense")).status, 422);
+
+  // Applicants: bulk_import / manual / online.
+  const reg = (source) => list(`/admin/registrations?event=${manualEvent.id}&source=${source}&limit=100`);
+  assert.deepEqual((await reg("bulk_import")).data.map((r) => r.entry_source), ["bulk_import", "bulk_import"]);
+  assert.deepEqual((await reg("manual")).data.map((r) => r.name), ["Manual Person"]);
+  assert.deepEqual((await reg("online")).data.map((r) => r.name), ["Online Person"]);
+  assert.equal((await list(`/admin/registrations?event=${manualEvent.id}&limit=100`)).meta.total, 4);
+  assert.equal((await list(`/admin/registrations?batch=${appBatch}`)).meta.total, 2);
+
+  // The flag is not published on the public site.
+  const pub = (await call("GET", `/public/events/${imported.id}`, { auth: null })).body.data;
+  assert.equal(pub.is_imported, undefined);
+});

@@ -3,7 +3,7 @@ import { issuesOf } from "../../lib/errors.js";
 import { audit } from "../../lib/audit.js";
 import { EVENT_STATUSES } from "../../lib/constants.js";
 import {
-  buildWorkbook, looseKey, normalizeText, parseBool, parseDate, readSheet, summarize,
+  buildWorkbook, looseKey, newImportBatch, normalizeText, parseBool, parseDate, readSheet, summarize,
 } from "../../lib/spreadsheet.js";
 import { ImageUrlError, importImage } from "../../lib/remoteImage.js";
 import { eventSchema, insertEvent } from "./events.service.js";
@@ -163,6 +163,7 @@ const span = (s, e) => (s === e ? fmt(s) : `${fmt(s)} to ${fmt(e)}`);
 export async function importEvents(file, user, scope, { dryRun = false } = {}) {
   const { rows } = readSheet(file.buffer, file.originalname, EVENT_COLUMNS, { sheetName: "Events" });
   const districts = await districtsFor(scope);
+  const batch = newImportBatch();
   const accepted = []; // rows of this file already imported (or valid in a dry run)
   const results = [];
 
@@ -226,7 +227,10 @@ export async function importEvents(file, user, scope, { dryRun = false } = {}) {
         await tx.query("SELECT pg_advisory_xact_lock(hashtext('events-import'), $1)", [key.district_id]);
         const dup = await existingDuplicate(tx, key);
         if (dup) return { dup };
-        return { inserted: await insertEvent(tx, key.district_id, data, user, { auditNote: " (bulk import)" }) };
+        const inserted = await insertEvent(tx, key.district_id, data, user, { auditNote: ` (bulk import ${batch})` });
+        // Marked as imported in the same transaction: never one without the other.
+        await tx.query("UPDATE events SET is_imported = TRUE, import_batch = $1 WHERE id = $2", [batch, inserted.id]);
+        return { inserted };
       });
       if (outcome.dup) {
         skip(`Already exists: "${outcome.dup.title_en || outcome.dup.title_mr}" (#${outcome.dup.id}) at this venue on ${span(outcome.dup.start_date, outcome.dup.end_date)}`);
@@ -243,10 +247,10 @@ export async function importEvents(file, user, scope, { dryRun = false } = {}) {
     }
   }
 
-  const summary = summarize(results, { dryRun });
+  const summary = summarize(results, { dryRun, batch });
   if (!dryRun && summary.imported) {
     await audit(user, "import", "events", null,
-      `Bulk imported ${summary.imported} event(s) from ${file.originalname} (${summary.skipped} skipped, ${summary.failed} failed)`);
+      `Bulk imported ${summary.imported} event(s) from ${file.originalname} as ${batch} (${summary.skipped} skipped, ${summary.failed} failed)`);
   }
   return summary;
 }

@@ -117,5 +117,9 @@ export const registrationListQuery = z.object({
   district: z.union([z.coerce.number().int().positive(), z.literal("")]).optional().default(""),
   status: z.union([z.enum(REGISTRATION_STATUSES), z.literal("")]).optional().default(""),
   quota: z.union([z.enum(QUOTA_TYPES), z.literal("")]).optional().default(""),
+  // How the application arrived: bulk_import (Excel / CSV), manual (Add
+  // applicant) or online (the public booking form).
+  source: z.union([z.enum(["bulk_import", "manual", "online"]), z.literal("")]).optional().default(""),
+  batch: z.string().trim().max(40).optional().default(""),
   sort: z.enum(["created_at", "name", "status", "business_name"]).optional().default("created_at"),
 });

@@ -4,7 +4,7 @@ import { audit } from "../../lib/audit.js";
 import { CASTE_CATEGORIES } from "../../lib/constants.js";
 import { hashAadhaar, normalizeUdyam, UDYAM_RE } from "../../lib/identity.js";
 import {
-  buildWorkbook, digitText, looseKey, normalizeText, parseDate, readSheet, summarize,
+  buildWorkbook, digitText, looseKey, newImportBatch, normalizeText, parseDate, readSheet, summarize,
 } from "../../lib/spreadsheet.js";
 import { getForm } from "../forms/forms.service.js";
 import { PHASE_SQL } from "../events/events.service.js";
@@ -230,6 +230,7 @@ export async function importApplicants(file, user, scope, { eventId = null, dryR
     categories: await categoriesAll(),
     natures: form.fields.find((f) => f.key === "nature_of_business")?.options ?? [],
   };
+  const batch = newImportBatch();
   const accepted = []; // { row, event, aadhaarHash, phone }
   const results = [];
 
@@ -296,8 +297,10 @@ export async function importApplicants(file, user, scope, { eventId = null, dryR
         const inserted = await insertApplication(tx, data, extra, {
           label, nature: natureLabel(form, data.nature_of_business), source: "manager", meta: {}, notes: data.dm_notes,
         });
+        // Marked as imported in the same transaction: never one without the other.
+        await tx.query("UPDATE vendor_registrations SET is_imported = TRUE, import_batch = $1 WHERE id = $2", [batch, inserted.id]);
         await audit(user, "create", "vendor_registrations", inserted.id,
-          `Added ${inserted.quota_type} application ${inserted.reference_no} for ${data.name} (bulk import)`, tx);
+          `Added ${inserted.quota_type} application ${inserted.reference_no} for ${data.name} (bulk import ${batch})`, tx);
         return { inserted };
       });
       if (outcome.clash) {
@@ -320,10 +323,10 @@ export async function importApplicants(file, user, scope, { eventId = null, dryR
     }
   }
 
-  const summary = summarize(results, { dryRun });
+  const summary = summarize(results, { dryRun, batch });
   if (!dryRun && summary.imported) {
     await audit(user, "import", "vendor_registrations", null,
-      `Bulk imported ${summary.imported} applicant(s) from ${file.originalname} (${summary.skipped} skipped, ${summary.failed} failed)`);
+      `Bulk imported ${summary.imported} applicant(s) from ${file.originalname} as ${batch} (${summary.skipped} skipped, ${summary.failed} failed)`);
   }
   return summary;
 }

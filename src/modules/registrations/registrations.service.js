@@ -21,6 +21,8 @@ const referenceNo = (eventId) =>
 const COLUMNS = `r.id, r.reference_no, r.event_id, r.quota_type, r.status, r.name, r.business_name,
   r.nature_of_business, r.category_id, r.category_ids, r.category_label, r.aadhaar_last4, r.udyam_number, r.udyam_verified,
   r.caste_category, r.caste_name, r.files, r.phone, r.phone_verified_at, r.email, r.extra, r.language, r.source, r.dm_notes,
+  r.is_imported, r.import_batch,
+  CASE WHEN r.is_imported THEN 'bulk_import' WHEN r.source = 'public' THEN 'online' ELSE 'manual' END AS entry_source,
   r.reviewed_by, r.reviewed_at, r.created_at, r.updated_at, r.deleted_at,
   e.title_mr AS event_title_mr, e.title_en AS event_title_en, e.district_id,
   d.name_en AS district_name_en, d.name_mr AS district_name_mr`;
@@ -251,6 +253,10 @@ export async function list(rawQuery, scope) {
   if (q.event) add(q.event, "r.event_id = $?");
   if (q.status) add(q.status, "r.status = $?");
   if (q.quota) add(q.quota, "r.quota_type = $?");
+  if (q.source === "bulk_import") where.push("r.is_imported");
+  if (q.source === "manual") where.push("NOT r.is_imported AND r.source = 'manager'");
+  if (q.source === "online") where.push("NOT r.is_imported AND r.source = 'public'");
+  if (q.batch) add(q.batch, "r.import_batch = $?");
   if (q.search) {
     add(likePattern(q.search),
       "(r.name ILIKE $? OR r.business_name ILIKE $? OR r.phone ILIKE $? OR r.reference_no ILIKE $? OR r.udyam_number ILIKE $? OR r.caste_name ILIKE $?)");
